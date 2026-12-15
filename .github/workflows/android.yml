@@ -1,17 +1,23 @@
 name: Build Custom Android APK
 
 on:
-  workflow_dispatch: # 仅手动点击触发，不浪费 Actions 额度
+  workflow_dispatch:
 
 env:
-  # 可选：直接将自建 hbbs 参数编进客户端二进制；若想安装后手动填，保持 "" 即可
+  # 可选：填入自建 hbbs 参数（如 "你的IP:51116"）可在编译期写死；留空则安装后手动填写
   RENDEZVOUS_SERVER: ""
   RS_PUB_KEY: ""
+  RUST_VERSION: "1.75"
+  CARGO_NDK_VERSION: "3.1.2"
+  CARGO_EXPAND_VERSION: "1.0.95"
+  FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
+  ANDROID_FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_ROOT: /home/runner/vcpkg
 
 jobs:
   build-android:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,7 +27,10 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential curl wget git zip unzip tar pkg-config cmake ninja-build clang libclang-dev nasm yasm  protobuf-compiler libssl-dev
+          sudo apt-get install -y \
+            build-essential clang cmake curl gcc-multilib git g++ g++-multilib \
+            libc6-dev libclang-dev libgtk-3-dev llvm-dev nasm ninja-build \
+            pkg-config protobuf-compiler libssl-dev unzip wget zip
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -36,36 +45,66 @@ jobs:
           echo "ANDROID_NDK_ROOT=$NDK_PATH" >> $GITHUB_ENV
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
 
-      - name: Setup Rust & cargo-ndk
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust 1.75
+        uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-linux-android
+          components: "rustfmt"
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk
-
-      - name: Setup vcpkg & native libraries
-        run: |
-          git clone https://github.com/microsoft/vcpkg.git $VCPKG_ROOT
-          $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
-          $VCPKG_ROOT/vcpkg install --triplet arm64-android --x-install-root=$VCPKG_ROOT/installed
-
-      - name: Setup Flutter
+      - name: Setup Flutter 3.22.3 for Bridge Generation
         uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          channel: "stable"
+          flutter-version: "3.22.3"
           cache: true
 
-      - name: Build Rust native library (arm64-v8a)
+      - name: Generate Flutter-Rust Bridge
         run: |
-           chmod +x ./flutter/ndk_arm64.sh
-           ./flutter/ndk_arm64.sh
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+          git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+          pushd flutter && flutter pub get --enforce-lockfile && popd
+          ~/.cargo/bin/flutter_rust_bridge_codegen \
+            --rust-input ./src/flutter_ffi.rs \
+            --dart-output ./flutter/lib/generated_bridge.dart \
+            --c-output ./flutter/macos/Runner/bridge_generated.h
+          git checkout -- flutter/pubspec.yaml flutter/pubspec.lock
+
+      - name: Setup Flutter 3.24.5 for Android
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch Flutter & Get Packages
+        run: |
+          FLUTTER_SDK=$(dirname $(dirname $(which flutter)))
+          git -C "$FLUTTER_SDK" apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          cd flutter
+          flutter pub get --enforce-lockfile
+
+      - name: Setup vcpkg & Install Android Native Dependencies
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git $VCPKG_ROOT
+          git -C $VCPKG_ROOT checkout ${{ env.VCPKG_COMMIT_ID }}
+          $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
+          chmod +x ./flutter/build_android_deps.sh
+          ./flutter/build_android_deps.sh "arm64-v8a"
+
+      - name: Build Rust Native Library (arm64-v8a)
+        run: |
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          chmod +x ./flutter/ndk_arm64.sh
+          ./flutter/ndk_arm64.sh
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
 
       - name: Build Android APK
         working-directory: flutter
-        run: |
-          flutter pub get
-          flutter build apk --release --target-platform android-arm64
+        run: flutter build apk --release --target-platform android-arm64
 
       - name: Sign Android APK
         env:
