@@ -48,7 +48,7 @@ jobs:
         run: |
           git clone https://github.com/microsoft/vcpkg.git $VCPKG_ROOT
           $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
-          $VCPKG_ROOT/vcpkg install --classic libvpx:arm64-android libyuv:arm64-android opus:arm64-android aom:arm64-android
+          $VCPKG_ROOT/vcpkg install --triplet arm64-android --x-install-root=$VCPKG_ROOT/installed
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
