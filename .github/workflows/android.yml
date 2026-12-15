@@ -1,0 +1,84 @@
+name: Build Custom Android APK
+
+on:
+  workflow_dispatch: # 仅手动点击触发，不浪费 Actions 额度
+
+env:
+  # 可选：直接将自建 hbbs 参数编进客户端二进制；若想安装后手动填，保持 "" 即可
+  RENDEZVOUS_SERVER: ""
+  RS_PUB_KEY: ""
+  VCPKG_ROOT: /home/runner/vcpkg
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl wget git zip unzip tar pkg-config cmake ninja-build clang libclang-dev nasm yasm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.3.11579264"
+
+      - name: Setup Rust & cargo-ndk
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Setup vcpkg & native libraries
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git $VCPKG_ROOT
+          $VCPKG_ROOT/bootstrap-vcpkg.sh -disableMetrics
+          $VCPKG_ROOT/vcpkg install libvpx:arm64-android libyuv:arm64-android opus:arm64-android aom:arm64-android
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Build Rust native library (arm64-v8a)
+        working-directory: flutter
+        run: |
+          chmod +x ndk_arm64.sh
+          ./ndk_arm64.sh
+
+      - name: Build Android APK
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Sign Android APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > release.jks
+          APKSIGNER=$(find $ANDROID_HOME/build-tools -name "apksigner" | sort -V | tail -n 1)
+          APK_PATH=$(find flutter/build/app/outputs/flutter-apk -name "*-release.apk" | head -n 1)
+          $APKSIGNER sign --ks release.jks --ks-key-alias rdkey --ks-pass pass:"$KEYSTORE_PASS" --out viewer-signed.apk "$APK_PATH"
+          $APKSIGNER verify --verbose viewer-signed.apk
+
+      - name: Upload Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: custom-viewer-arm64
+          path: viewer-signed.apk
